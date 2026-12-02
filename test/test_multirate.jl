@@ -332,6 +332,107 @@ end
     @test multirate_margins(mlc).gain_interval == (0.0, Inf)
 end
 
+@testset "Sensitivity functions at analysis points" begin
+    @named loop_closed = System([plant; fastfilter; slow_controller(slow(w)); hold; r ~ 0; d ~ 0], t)
+    opc = Dict(x => 0.0, xi => 0.0, w => 0.0)
+    mlS = multirate_sensitivity(loop_closed, :plant_input; op = opc)
+    mlT = multirate_comp_sensitivity(loop_closed, loop_closed.plant_input; op = opc)
+    mlR = multirate_looptransfer(loop_closed, :plant_input; op = opc)
+    @test [p.name for p in mlS.inputs] == [p.name for p in mlS.outputs] == [:plant_input]
+    @test length(mlS.inputs[1].times) == ratio
+    # The same model as the one created from the hybrid linearization
+    hl = get_sensitivity(loop_closed, :plant_input; op = opc, hybrid = true)
+    @test all(lifted_matrices(mlS) .≈ lifted_matrices(multirate_linearization(hl)))
+    wv = exp10.(range(-1, log10(π / dts), length = 7))
+    S, T, R = (freqresp(lifted_ss(m).sys, wv) for m in (mlS, mlT, mlR))
+    for k in eachindex(wv)
+        @test S[:, :, k] + T[:, :, k] ≈ I
+        # S = (I - R)⁻¹ with the loop-transfer function R of `get_looptransfer`
+        @test S[:, :, k] * (I - R[:, :, k]) ≈ I
+    end
+    @test sort(multipliers(mlS; exclude_exact_zeros = true), by = abs) ≈ sort(multipliers(ml; exclude_exact_zeros = true), by = abs) rtol = 1e-8
+end
+
+@testset "Step response" begin
+    nper = 4
+    ys, ws, uds = simulate_reference(m -> 1.0, m -> 0.0, nper)
+    # The step of `d` at its first instant; `ud` is computed at the same event
+    s = multirate_step(ml, 1, 3, (nper - 1) * dts)
+    @test s.t ≈ dts .* (0:nper-1)
+    @test s.y ≈ real(uds)
+    s = multirate_step(ml, Symbol("d(t)"), Symbol("w(t)"), (ratio * nper - 1) * dtf)
+    @test s.t ≈ dtf .* (0:ratio*nper-1)
+    @test s.y ≈ real(ws)
+    # A time span shorter than one period
+    s = multirate_step(ml, 1, 3, dts / 2)
+    @test s.t == [0.0]
+    @test s.y ≈ real(uds[1:1])
+    # A time span that ends before the first sample of the output
+    @test isempty(multirate_step(multirate_linearization(loop, [d, r], [y, w, ud]; op, t0 = dtf), 1, 3, (dts - dtf) / 2).t)
+    # With the period starting at the second fast tick, the step of `d` is applied at that
+    # tick and `ud` is first computed one fast tick before the end of the period
+    ml2 = multirate_linearization(loop, [d, r], [y, w, ud]; op, t0 = dtf)
+    ys2, ws2, uds2 = simulate_reference(m -> m >= 1 ? 1.0 : 0.0, m -> 0.0, nper + 1)
+    s = multirate_step(ml2, 1, 3, (nper - 1) * dts)
+    @test s.t ≈ (dts - dtf) .+ dts .* (0:nper-2)
+    @test s.y ≈ real(uds2[2:nper])
+    # An unstable mode that is not observable from the output does not affect the response
+    @variables v(t) xu(t)
+    kv = ShiftIndex(Clock(0.1))
+    @named hidden = System([v(kv) ~ 0.5 * v(kv - 1) + r(kv); D(xu) ~ 200 * xu + Hold(v)], t)
+    mlh = multirate_linearization(hidden, [r], [v]; op = Dict(v => 0.0, xu => 0.0, r => 0.0))
+    @test maximum(abs, multipliers(mlh)) > 1
+    sh = multirate_step(mlh, 1, 1, 4.0)
+    @test all(isfinite, sh.y)
+    @test sh.y[end] ≈ 2
+end
+
+@testset "Exact zero multipliers" begin
+    nonzero_eigvals = ControlSystemsMTK.nonzero_eigvals
+    sortabs(v) = sort(v, by = abs)
+    # The hold variables of the two-rate loop are exact zeros; the remaining multipliers agree
+    # with the nonzero eigenvalues of the monodromy matrix
+    λ = multipliers(ml)
+    λnz = multipliers(ml; exclude_exact_zeros = true)
+    @test all(z -> abs(z) > 1e-10, λnz)
+    @test sortabs(λnz) ≈ sortabs(filter(z -> abs(z) > 1e-10, λ))
+    # Identical rows: the difference of the two state variables is zero after one period
+    F = [0.5 0.1 0.2; 0.3 0.2 0.1; 0.3 0.2 0.1]
+    @test length(nonzero_eigvals(F)) == 2
+    @test sortabs(nonzero_eigvals(F)) ≈ sortabs(filter(z -> abs(z) > 1e-12, eigvals(F)))
+    # A chain of delays that drives a first-order system
+    @test nonzero_eigvals([0.0 0 0; 1 0 0; 0 1 0.5]) == [0.5]
+    @test isempty(nonzero_eigvals(zeros(2, 2)))
+    # Small and poorly conditioned nonzero eigenvalues are retained
+    for sc in (1.0, 1e8)
+        Ds = Diagonal([1.0, sc])
+        z = sortabs(nonzero_eigvals(Ds * [5e-7 1; 0 0.5] / Ds))
+        @test z[1] ≈ 5e-7 rtol = 1e-8
+        @test z[2] ≈ 0.5
+    end
+    @test sortabs(nonzero_eigvals(diagm([1e-18, 0.5]))) == [1e-18, 0.5]
+    a = 2.0^26
+    @test sort(real(nonzero_eigvals(2 * [a a-1; -(a+1) -a]))) ≈ [-2, 2] rtol = 1e-6
+    # A nilpotent block with a dense pattern is returned as computed, the other multipliers
+    # are retained
+    @test any(z -> z ≈ 1.2, nonzero_eigvals(cat(2.0^50 * [1 1; -1 -1], 1.2; dims = (1, 2))))
+    # The multipliers do not depend on the scaling of a state variable of the plant
+    kc = ShiftIndex(Clock(0.1))
+    @variables xs(t) ys(t) us(t)
+    for sc in (1.0, 1e15)
+        @named scaled = System([D(xs) ~ -xs + Hold(us) / sc; ys ~ sc * xs; us ~ -30 * Sample(0.1)(ys) + d], t)
+        mls = multirate_linearization(scaled, [d], [ys]; op = Dict(xs => 0.0, d => 0.0))
+        @test multipliers(mls; exclude_exact_zeros = true) ≈ [exp(-0.1) - 30 * (1 - exp(-0.1))] rtol = 1e-6
+    end
+    # The multipliers of the state variables that are connected to the selected signals
+    @variables v(t) xu(t)
+    kv = ShiftIndex(Clock(0.1))
+    @named hidden = System([v(kv) ~ 0.5 * v(kv - 1) + r(kv); D(xu) ~ 200 * xu + Hold(v)], t)
+    mlh = multirate_linearization(hidden, [r], [v]; op = Dict(v => 0.0, xu => 0.0, r => 0.0))
+    @test any(z -> abs(z) > 1, multipliers(mlh))
+    @test multipliers(mlh; inputs = 1, outputs = 1, exclude_exact_zeros = true) ≈ [0.5]
+end
+
 @testset "Unsupported models" begin
     @test_throws "multirate_linearization" named_ss(loop, [d, r], [y]; op, hybrid = true)
     kn = ShiftIndex(Clock(dtf * sqrt(2)))

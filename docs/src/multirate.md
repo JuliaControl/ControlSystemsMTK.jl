@@ -188,7 +188,24 @@ maximum(abs, λ)
 isstable(ml)
 ```
 
-Hold variables that are redundant contribute multipliers that are zero.
+Hold variables that are redundant contribute multipliers that are zero, and so do chains of delays. A zero eigenvalue of a Jordan block of size ``m`` is computed with an error of the order of ``\varepsilon^{1/m}``, so that its computed value cannot be distinguished from a small nonzero multiplier by its magnitude. With `exclude_exact_zeros = true`, [`multipliers`](@ref) omits the zero multipliers that are identified without a tolerance: those of state variables that do not influence themselves through the dynamics of one period, according to the sparsity pattern of the monodromy matrix, and those of pairs of state variables that are equal after one period, such as a hold variable and the variable that it holds.
+
+```@example MULTIRATE
+multipliers(ml; exclude_exact_zeros = true)
+```
+
+The keyword arguments `inputs` and `outputs` select the multipliers of the state variables that are structurally connected to these signals.
+
+### Step response
+
+[`multirate_step`](@ref) computes the response of an output to a unit step of an input at the instants of the output, with the times relative to the instant at which the step is applied. The response of the output of the controller `ud` to a step of the disturbance `d` is
+
+```@example MULTIRATE
+res = multirate_step(ml, Symbol("d(t)"), Symbol("ud(t)"), 3)
+plot(res.t, res.y, seriestype = :steppost, marker = :circle, label = "ud", xlabel = "Time after the step [s]")
+```
+
+The times account for the phases of the clocks and for the start `t0` of the period, which determines the instant of the input at which the step is applied.
 
 ### Frequency-domain functions
 
@@ -262,12 +279,11 @@ Refinement of the grid approximates the gains between continuous-time signals (Y
 
 ### Sensitivity functions
 
-`get_sensitivity`, `get_comp_sensitivity` and `get_looptransfer` return a `HybridLinearization` with the keyword argument `hybrid = true`, from which the periodic model is created. The sensitivity function is formed for the complete interconnection before any frequency function is evaluated: the fundamental response of the sensitivity function is in general not ``1/(1 + L^0)``, where ``L^0`` is the fundamental response of the loop-transfer function. The sensitivity function at the plant input is
+[`multirate_sensitivity`](@ref), [`multirate_comp_sensitivity`](@ref) and [`multirate_looptransfer`](@ref) create the periodic model of the sensitivity function, the complementary sensitivity function and the loop-transfer function at an analysis point, with the signals named after the analysis point. They are computed from the `HybridLinearization` that `get_sensitivity`, `get_comp_sensitivity` and `get_looptransfer` return with the keyword argument `hybrid = true`. The sensitivity function is formed for the complete interconnection before any frequency function is evaluated: the fundamental response of the sensitivity function is in general not ``1/(1 + L^0)``, where ``L^0`` is the fundamental response of the loop-transfer function. The sensitivity function at the plant input is
 
 ```@example MULTIRATE
 @named multi_closed = System([plant; fastfilter; controller(slow(yf)); hold; r ~ 0; d ~ 0], t)
-hl = get_sensitivity(multi_closed, multi_closed.plant_input; op, hybrid = true)
-mlS = multirate_linearization(hl)
+mlS = multirate_sensitivity(multi_closed, multi_closed.plant_input; op)
 plot(w, abs.(fundamental_response(mlS, 1, 1, w)), label = "Fundamental sensitivity",
     xscale = :log10, yscale = :log10, xlabel = "Frequency [rad/s]", legend = :bottomright)
 plot!(w, performance_frequency_gain(mlS, 1, 1, w), label = "Performance frequency gain")
@@ -338,6 +354,7 @@ In this example, the magnitude of the approximation agrees with the fundamental 
 |:---|:---|:---|
 | Stability | [`multipliers`](@ref), [`isstable`](@ref) | Exact for the linearization |
 | Simulation and norms with tools for time-invariant systems | [`lifted_ss`](@ref) | Exact at the instants of the signals |
+| Step response at the instants of a signal | [`multirate_step`](@ref) | Exact at the instants of the output |
 | Loop shaping, location of a peak in frequency | [`fundamental_response`](@ref), [`harmonic_response`](@ref) | Exact amplitude of each component; no certificate of stability or robustness |
 | Detection of aliasing | [`performance_frequency_gain`](@ref) in relation to the fundamental response | Among the components that the output distinguishes |
 | Largest gain (H∞ norm) | [`robust_frequency_gain`](@ref) | For a stable model, its supremum over frequency is the H∞ norm of the lifted system between the selected signals, that is, the induced ``\ell_2`` norm between their sequences of values |
