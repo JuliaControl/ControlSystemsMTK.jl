@@ -458,39 +458,49 @@ function lifted_ss(ml::MultirateLinearization)
 end
 
 """
-    multipliers(ml::MultirateLinearization; exclude_zero = false, inputs = nothing, outputs = nothing)
+    multipliers(ml::MultirateLinearization; exclude_exact_zeros = false, inputs = nothing, outputs = nothing)
 
 The characteristic multipliers of the periodic model: the eigenvalues of the monodromy
 matrix. The model is exponentially stable if and only if all multipliers have magnitude
 smaller than one. Hold variables that are redundant contribute multipliers that are zero.
 
 # Keyword arguments
-- `inputs`, `outputs`: Names or indices of signals of `ml`. If given, the multipliers of the
-  lifted system between these signals are returned, after the removal of the state variables
-  that are not structurally connected to them (`sminreal`). `nothing` selects all signals.
-- `exclude_zero`: Remove the multipliers that are zero, see below.
+- `inputs`, `outputs`: Names or indices of signals of `ml`. If given, the state variables
+  that are not structurally connected to these signals are removed from the periodic model
+  before the monodromy matrix is formed, see below. `nothing` selects all signals.
+- `exclude_exact_zeros`: Omit the multipliers that are identified as exactly zero, see below.
 
-# Zero multipliers
-The monodromy matrix has zero eigenvalues for state variables that do not affect the state
-after one period, such as hold variables that are overwritten before they are read, and for
-deadbeat dynamics, such as pure delays. A zero eigenvalue of multiplicity `m` is computed with
-an error of the order of `ε^(1/m)`, so its computed value cannot be distinguished from a small
-nonzero multiplier by its magnitude. With `exclude_zero = true`, the zero multipliers are
-instead determined from the null space of the monodromy matrix `F`: state variables whose
-column of `F` is zero are removed, and the null space of the diagonally balanced matrix,
-determined from its singular values with the tolerance `n ε σ₁`, is deflated with an
-orthogonal transformation, repeatedly until the matrix is nonsingular. The eigenvalues of the
-remaining matrix are returned. They are the nonzero multipliers, and the multiplicity of the
-zero multiplier is the reduction of the dimension.
+# Exact zeros
+Two kinds of zero eigenvalues of the monodromy matrix `F` are identified without a tolerance:
+- If the rows `i` and `j` of `F` are identical, the difference of the state variables `i` and
+  `j` is zero after one period, for example for a hold variable and the variable that it
+  holds. The coordinate `x_j - x_i` contributes an eigenvalue that is exactly zero and is
+  eliminated, which adds column `j` to column `i` and removes row and column `j`.
+- `F` is permuted to block-triangular form according to the strongly connected components of
+  the directed graph with an edge from state variable `j` to state variable `i` if `F[i, j]`
+  is nonzero, and the multipliers are the eigenvalues of the diagonal blocks. A component that
+  consists of one state variable `i` with `F[i, i] = 0` contributes an eigenvalue that is
+  exactly zero. Such state variables do not influence themselves through the dynamics of one
+  period, for example hold variables that are overwritten before they are read and the state
+  variables of a chain of delays.
+
+With `exclude_exact_zeros = true`, these eigenvalues are omitted. A zero eigenvalue of a block
+that is nilpotent in another way, such as the dynamics of a dense deadbeat controller, is
+computed with an error of the order of `ε^(1/m)` for a Jordan block of size `m`, and is
+returned as computed.
+
+# Selected signals
+A state variable is retained if it is reachable from an input of `inputs` and if an output
+of `outputs` is reachable from it, in the union of the sparsity patterns of the matrices of
+all events. The removed state variables do not affect the response from `inputs` to
+`outputs`, and the multipliers of the removed state variables are omitted.
 """
-function multipliers(ml::MultirateLinearization; exclude_zero = false, inputs = nothing, outputs = nothing)
-    F, G, H, E = lifted_matrices(ml)
+function multipliers(ml::MultirateLinearization; exclude_exact_zeros = false, inputs = nothing, outputs = nothing)
     if inputs !== nothing || outputs !== nothing
-        uch = signal_channels(ml.inputs, inputs, "input")
-        ych = signal_channels(ml.outputs, outputs, "output")
-        F = sminreal(ss(F, G[:, uch], H[ych, :], E[ych, uch], ml.Tc)).A
+        ml = connected_model(ml, signal_channels(ml.inputs, inputs, "input"), signal_channels(ml.outputs, outputs, "output"))
     end
-    exclude_zero ? nonzero_eigvals(F) : eigvals(F)
+    F = lifted_matrices(ml)[1]
+    exclude_exact_zeros ? nonzero_eigvals(F) : eigvals(F)
 end
 
 # The lifted channels of the signals `s` (names or indices) among `ports`, all channels for
@@ -500,27 +510,106 @@ function signal_channels(ports, s, kind)
     reduce(vcat, (find_port(ports, si, kind).channels for si in vcat(s)); init = Int[])
 end
 
-# The nonzero eigenvalues of `F`, see `multipliers`
+# The periodic model restricted to the state variables that are reachable from the input
+# channels `uch` and from which an output channel of `ych` is reachable, in the union of the
+# sparsity patterns of the event matrices. The removed state variables are zero for zero
+# initial conditions or do not affect the selected outputs, so the response between the
+# selected channels is unchanged.
+function connected_model(ml::MultirateLinearization, uch, ych)
+    n = length(ml.x)
+    pattern = falses(n, n)
+    for Ak in ml.A
+        pattern .|= .!iszero.(Ak)
+    end
+    function closure(start, forward)
+        seen = copy(start)
+        stack = findall(seen)
+        while !isempty(stack)
+            j = pop!(stack)
+            for i in 1:n
+                (forward ? pattern[i, j] : pattern[j, i]) || continue
+                seen[i] && continue
+                seen[i] = true
+                push!(stack, i)
+            end
+        end
+        seen
+    end
+    driven = falses(n)
+    observed = falses(n)
+    for k in eachindex(ml.A)
+        driven .|= vec(any(!iszero, ml.B[k][:, uch]; dims = 2))
+        rows = findall(in(ych), ml.output_channels[k])
+        observed .|= vec(any(!iszero, ml.C[k][rows, :]; dims = 1))
+    end
+    keep = findall(closure(driven, true) .& closure(observed, false))
+    MultirateLinearization([Ak[keep, keep] for Ak in ml.A], [Bk[keep, :] for Bk in ml.B],
+        [Ck[:, keep] for Ck in ml.C], ml.D, ml.output_channels, ml.Tc, ml.t0, ml.event_times,
+        ml.x[keep], ml.inputs, ml.outputs, ml.hl)
+end
+
+# The eigenvalues of `F` without the exact zeros, see `multipliers`
 function nonzero_eigvals(F)
-    keep = collect(axes(F, 1))
+    F = Matrix(F)
     while true
-        zc = [j for j in eachindex(keep) if all(iszero, @view F[keep, keep[j]])]
-        isempty(zc) && break
-        deleteat!(keep, zc)
+        n = size(F, 1)
+        pair = nothing
+        for i in 1:n, j in i+1:n
+            if view(F, i, :) == view(F, j, :)
+                pair = (i, j)
+                break
+            end
+        end
+        pair === nothing && break
+        i, j = pair
+        keep = [k for k in 1:n if k != j]
+        F[:, i] .+= F[:, j]
+        F = F[keep, keep]
     end
-    M = Matrix{Float64}(F[keep, keep])
-    while !isempty(M)
-        LAPACK.gebal!('S', M)
-        f = svd(M)
-        tol = size(M, 1) * eps() * first(f.S)
-        k = count(<=(tol), f.S)
-        k == 0 && break
-        # With the orthonormal basis [W N] of which N spans the null space, the matrix is
-        # similar to [W'MW 0; N'MW 0], whose eigenvalues are those of W'MW and zero
-        W = f.V[:, 1:end-k]
-        M = W' * M * W
+    structurally_nonzero_eigvals(F)
+end
+
+# The eigenvalues of the diagonal blocks of the strongly connected components of the graph of
+# `F` that are not structurally zero, computed with Tarjan's algorithm
+function structurally_nonzero_eigvals(F)
+    n = size(F, 1)
+    index = zeros(Int, n)
+    low = zeros(Int, n)
+    onstack = falses(n)
+    stack = Int[]
+    counter = 0
+    λ = ComplexF64[]
+    function visit(j)
+        counter += 1
+        index[j] = low[j] = counter
+        push!(stack, j)
+        onstack[j] = true
+        for i in 1:n
+            iszero(F[i, j]) && continue
+            if index[i] == 0
+                visit(i)
+                low[j] = min(low[j], low[i])
+            elseif onstack[i]
+                low[j] = min(low[j], index[i])
+            end
+        end
+        if low[j] == index[j]
+            component = Int[]
+            while true
+                i = pop!(stack)
+                onstack[i] = false
+                push!(component, i)
+                i == j && break
+            end
+            if length(component) > 1 || !iszero(F[j, j])
+                append!(λ, eigvals(F[component, component]))
+            end
+        end
     end
-    eigvals(M)
+    for j in 1:n
+        index[j] == 0 && visit(j)
+    end
+    λ
 end
 
 """
@@ -574,28 +663,33 @@ such an instant follows the order of the operations at the event; the output con
 step if it depends directly on the input. The values at the instants of `y` before `t_u` are
 zero and are not returned.
 
-The state variables of the lifted system that are not structurally connected to `u` and `y`
-are removed before the simulation, so that a mode that does not affect the response, such as
-an unstable mode that is not observable from `y`, does not affect the computed values.
+The state variables that are not structurally connected to `u` and `y` in the periodic model
+are removed before the lifted system is formed and simulated (see [`multipliers`](@ref)), so
+that a structurally disconnected mode, such as an unstable mode that does not influence `y`,
+does not affect the computed values. A mode that is unobservable from `y` because of a
+cancellation of nonzero coefficients is retained.
 """
 function multirate_step(ml::MultirateLinearization, u, y, tend)
     up = find_port(ml.inputs, u, "input")
     yp = find_port(ml.outputs, y, "output")
-    F, G, H, E = lifted_matrices(ml)
-    sys = sminreal(ss(F, G[:, up.channels], H[yp.channels, :], E[yp.channels, up.channels], ml.Tc))
+    F, G, H, E = lifted_matrices(connected_model(ml, up.channels, yp.channels))
+    sys = ss(F, G[:, up.channels], H[yp.channels, :], E[yp.channels, up.channels], ml.Tc)
     Tc = ml.Tc
     # The time of the event of an instant: the instants of an event precede its time, which
     # is the last of them, by less than the tolerance
     event_time(τ) = ml.event_times[searchsortedfirst(ml.event_times, τ)]
     tu = event_time(first(up.times))
-    ty = event_time.(yp.times)
-    margin = 1e-9 * Tc
-    nper = max(floor(Int, (tend + tu - minimum(ty) + margin) / Tc), 0) + 1
-    Y = lsim(sys, ones(length(up.channels), nper), Tc .* (0:nper-1)).y
-    samples = [(ty[r] - tu + (m - 1) * Tc, Y[r, m]) for m in 1:nper for r in eachindex(ty)]
-    filter!(s -> 0 <= s[1] <= tend + margin, samples)
+    # Relative times of the instants of `y` within the first period after `tu`; the rounding
+    # error of the absolute times is of the order of `eps(t0 + Tc)`
+    δ = event_time.(yp.times) .- tu
+    margin = 8 * eps(abs(ml.t0) + Tc)
+    # `lsim` requires at least two samples; samples after `tend` are discarded below
+    nper = max(floor(Int, (tend - minimum(δ) + margin) / Tc) + 1, 2)
+    Y = lsim(sys, ones(length(up.channels), nper)).y
+    samples = [(δ[r] + (m - 1) * Tc, Y[r, m]) for m in 1:nper for r in eachindex(δ)]
+    filter!(s -> -margin <= s[1] <= tend + margin, samples)
     sort!(samples; by = first)
-    (; t = first.(samples), y = last.(samples))
+    (; t = [max(first(s), 0.0) for s in samples], y = last.(samples))
 end
 
 """
@@ -798,8 +892,12 @@ sensitivity function or the loop-transfer function at the analysis point `ap` of
 model `sys`, computed with `ModelingToolkit.get_sensitivity`, `get_comp_sensitivity` or
 `get_looptransfer` with `hybrid = true`. `ap` is an `AnalysisPoint`, its name as a `Symbol`,
 or a vector of these; the signals of the result are named after the analysis points, with one
-signal per scalar channel. The signals of several analysis points are required to belong to
-one clock partition, since their order cannot be recovered otherwise.
+signal per scalar channel. The loop-transfer function at an analysis point with several
+receivers has one input per receiver, and its inputs are named after the variables of the
+linearization. The signals of several analysis points are required to belong to one clock
+partition, since their order cannot be recovered otherwise. The analysis points and loop
+openings that are supported are those of `get_sensitivity`, `get_comp_sensitivity` and
+`get_looptransfer` with `hybrid = true`.
 
 `oversample`, `t0`, `continuous_rate` and `tol` are passed to
 [`multirate_linearization`](@ref); `loop_openings` and the remaining keyword arguments, such
@@ -826,7 +924,12 @@ multirate_looptransfer(sys::ModelingToolkit.AbstractSystem, ap; kwargs...) = mul
 function multirate_ap_linearization(fun, sys, ap; loop_openings = [], oversample = 1, t0 = 0.0, continuous_rate = :fastest, tol = 1e-9, kwargs...)
     names = signal_channel_names(sys, vcat(ap))
     hl = hybrid_linearization(fun, sys, ap; loop_openings, kwargs...)
-    multirate_linearization(hl; oversample, t0, continuous_rate, tol, input_names = names, output_names = names)
+    # The loop-transfer function at an analysis point with several receivers has one input per
+    # receiver; its signals keep the names of the linearization
+    nu = sum(p -> p.nu_user, hl.partitions)
+    ny = sum(p -> p.ny_user, hl.partitions)
+    multirate_linearization(hl; oversample, t0, continuous_rate, tol,
+        input_names = nu == length(names) ? names : nothing, output_names = ny == length(names) ? names : nothing)
 end
 
 """

@@ -188,13 +188,13 @@ maximum(abs, λ)
 isstable(ml)
 ```
 
-Hold variables that are redundant contribute multipliers that are zero, and so do deadbeat dynamics such as pure delays. A zero eigenvalue of multiplicity ``m`` is computed with an error of the order of ``\varepsilon^{1/m}``, so that its computed value cannot be distinguished from a small nonzero multiplier by its magnitude. With `exclude_zero = true`, [`multipliers`](@ref) determines the zero multipliers from the null space of the monodromy matrix instead and returns the nonzero multipliers:
+Hold variables that are redundant contribute multipliers that are zero, and so do chains of delays. A zero eigenvalue of a Jordan block of size ``m`` is computed with an error of the order of ``\varepsilon^{1/m}``, so that its computed value cannot be distinguished from a small nonzero multiplier by its magnitude. With `exclude_exact_zeros = true`, [`multipliers`](@ref) omits the zero multipliers that are identified without a tolerance: those of state variables that do not influence themselves through the dynamics of one period, according to the sparsity pattern of the monodromy matrix, and those of pairs of state variables that are equal after one period, such as a hold variable and the variable that it holds.
 
 ```@example MULTIRATE
-multipliers(ml; exclude_zero = true)
+multipliers(ml; exclude_exact_zeros = true)
 ```
 
-The keyword arguments `inputs` and `outputs` select the multipliers of the lifted system between these signals, after the removal of the state variables that are not structurally connected to them.
+The keyword arguments `inputs` and `outputs` select the multipliers of the state variables that are structurally connected to these signals.
 
 ### Step response
 
