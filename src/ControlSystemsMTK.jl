@@ -36,7 +36,8 @@ export build_quadratic_cost_matrix
 export get_named_sensitivity, get_named_comp_sensitivity, get_named_looptransfer
 export MultirateLinearization, MultiratePort, multirate_linearization, lifted_ss, multipliers
 export fundamental_response, harmonic_response, performance_frequency_gain, robust_frequency_gain
-export multirate_margins, single_rate_ss
+export multirate_margins, single_rate_ss, multirate_step
+export multirate_sensitivity, multirate_comp_sensitivity, multirate_looptransfer
 
 """
 Default keyword arguments forwarded to ModelingToolkit's linearization (and through it to

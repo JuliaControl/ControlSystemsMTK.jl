@@ -458,13 +458,70 @@ function lifted_ss(ml::MultirateLinearization)
 end
 
 """
-    multipliers(ml::MultirateLinearization)
+    multipliers(ml::MultirateLinearization; exclude_zero = false, inputs = nothing, outputs = nothing)
 
 The characteristic multipliers of the periodic model: the eigenvalues of the monodromy
 matrix. The model is exponentially stable if and only if all multipliers have magnitude
 smaller than one. Hold variables that are redundant contribute multipliers that are zero.
+
+# Keyword arguments
+- `inputs`, `outputs`: Names or indices of signals of `ml`. If given, the multipliers of the
+  lifted system between these signals are returned, after the removal of the state variables
+  that are not structurally connected to them (`sminreal`). `nothing` selects all signals.
+- `exclude_zero`: Remove the multipliers that are zero, see below.
+
+# Zero multipliers
+The monodromy matrix has zero eigenvalues for state variables that do not affect the state
+after one period, such as hold variables that are overwritten before they are read, and for
+deadbeat dynamics, such as pure delays. A zero eigenvalue of multiplicity `m` is computed with
+an error of the order of `ε^(1/m)`, so its computed value cannot be distinguished from a small
+nonzero multiplier by its magnitude. With `exclude_zero = true`, the zero multipliers are
+instead determined from the null space of the monodromy matrix `F`: state variables whose
+column of `F` is zero are removed, and the null space of the diagonally balanced matrix,
+determined from its singular values with the tolerance `n ε σ₁`, is deflated with an
+orthogonal transformation, repeatedly until the matrix is nonsingular. The eigenvalues of the
+remaining matrix are returned. They are the nonzero multipliers, and the multiplicity of the
+zero multiplier is the reduction of the dimension.
 """
-multipliers(ml::MultirateLinearization) = eigvals(lifted_matrices(ml)[1])
+function multipliers(ml::MultirateLinearization; exclude_zero = false, inputs = nothing, outputs = nothing)
+    F, G, H, E = lifted_matrices(ml)
+    if inputs !== nothing || outputs !== nothing
+        uch = signal_channels(ml.inputs, inputs, "input")
+        ych = signal_channels(ml.outputs, outputs, "output")
+        F = sminreal(ss(F, G[:, uch], H[ych, :], E[ych, uch], ml.Tc)).A
+    end
+    exclude_zero ? nonzero_eigvals(F) : eigvals(F)
+end
+
+# The lifted channels of the signals `s` (names or indices) among `ports`, all channels for
+# `nothing`
+function signal_channels(ports, s, kind)
+    s === nothing && return reduce(vcat, (p.channels for p in ports); init = Int[])
+    reduce(vcat, (find_port(ports, si, kind).channels for si in vcat(s)); init = Int[])
+end
+
+# The nonzero eigenvalues of `F`, see `multipliers`
+function nonzero_eigvals(F)
+    keep = collect(axes(F, 1))
+    while true
+        zc = [j for j in eachindex(keep) if all(iszero, @view F[keep, keep[j]])]
+        isempty(zc) && break
+        deleteat!(keep, zc)
+    end
+    M = Matrix{Float64}(F[keep, keep])
+    while !isempty(M)
+        LAPACK.gebal!('S', M)
+        f = svd(M)
+        tol = size(M, 1) * eps() * first(f.S)
+        k = count(<=(tol), f.S)
+        k == 0 && break
+        # With the orthonormal basis [W N] of which N spans the null space, the matrix is
+        # similar to [W'MW 0; N'MW 0], whose eigenvalues are those of W'MW and zero
+        W = f.V[:, 1:end-k]
+        M = W' * M * W
+    end
+    eigvals(M)
+end
 
 """
     isstable(ml::MultirateLinearization)
@@ -499,6 +556,46 @@ function lifted_freqresp(ml, u, y, w)
     # evaluation of the frequency response
     sys = sminreal(ss(F, G[:, u.channels], H[y.channels, :], E[y.channels, u.channels], ml.Tc))
     freqresp(sys, w)
+end
+
+"""
+    multirate_step(ml::MultirateLinearization, u, y, tend)
+
+The response of the output `y` to a unit step of the input `u`, at the instants of `y`. `u`
+and `y` are names or indices of signals of `ml`. The step is applied at the first instant
+`t_u` of `u` in the period that starts at `ml.t0`, and the input has the value one at all
+instants of `u` from `t_u` on.
+
+Returns `(; t, y)`, the times `t` relative to `t_u` and the values `y` of the output, in
+chronological order, for the instants of `y` from `t_u` up to `t_u + tend`. Instants that
+belong to one event of the schedule (see [`multirate_linearization`](@ref)) have the same
+time, so that an instant of `y` that coincides with `t_u` has the time zero. The value at
+such an instant follows the order of the operations at the event; the output contains the
+step if it depends directly on the input. The values at the instants of `y` before `t_u` are
+zero and are not returned.
+
+The state variables of the lifted system that are not structurally connected to `u` and `y`
+are removed before the simulation, so that a mode that does not affect the response, such as
+an unstable mode that is not observable from `y`, does not affect the computed values.
+"""
+function multirate_step(ml::MultirateLinearization, u, y, tend)
+    up = find_port(ml.inputs, u, "input")
+    yp = find_port(ml.outputs, y, "output")
+    F, G, H, E = lifted_matrices(ml)
+    sys = sminreal(ss(F, G[:, up.channels], H[yp.channels, :], E[yp.channels, up.channels], ml.Tc))
+    Tc = ml.Tc
+    # The time of the event of an instant: the instants of an event precede its time, which
+    # is the last of them, by less than the tolerance
+    event_time(τ) = ml.event_times[searchsortedfirst(ml.event_times, τ)]
+    tu = event_time(first(up.times))
+    ty = event_time.(yp.times)
+    margin = 1e-9 * Tc
+    nper = max(floor(Int, (tend + tu - minimum(ty) + margin) / Tc), 0) + 1
+    Y = lsim(sys, ones(length(up.channels), nper), Tc .* (0:nper-1)).y
+    samples = [(ty[r] - tu + (m - 1) * Tc, Y[r, m]) for m in 1:nper for r in eachindex(ty)]
+    filter!(s -> 0 <= s[1] <= tend + margin, samples)
+    sort!(samples; by = first)
+    (; t = first.(samples), y = last.(samples))
 end
 
 """
@@ -688,9 +785,48 @@ function multirate_margins(ml::MultirateLinearization; σ = 0, N = 400)
 end
 
 function multirate_margins(sys::ModelingToolkit.AbstractSystem, ap; σ = 0, N = 400, oversample = 1, t0 = 0.0, continuous_rate = :fastest, tol = 1e-9, kwargs...)
-    hl = hybrid_linearization(get_sensitivity, sys, ap; kwargs...)
-    ml = multirate_linearization(hl; oversample, t0, continuous_rate, tol)
-    multirate_margins(ml; σ, N)
+    multirate_margins(multirate_sensitivity(sys, ap; oversample, t0, continuous_rate, tol, kwargs...); σ, N)
+end
+
+"""
+    multirate_sensitivity(sys, ap; loop_openings = [], oversample = 1, t0 = 0.0, continuous_rate = :fastest, tol = 1e-9, kwargs...)
+    multirate_comp_sensitivity(sys, ap; ...)
+    multirate_looptransfer(sys, ap; ...)
+
+The [`MultirateLinearization`](@ref) of the sensitivity function, the complementary
+sensitivity function or the loop-transfer function at the analysis point `ap` of the hybrid
+model `sys`, computed with `ModelingToolkit.get_sensitivity`, `get_comp_sensitivity` or
+`get_looptransfer` with `hybrid = true`. `ap` is an `AnalysisPoint`, its name as a `Symbol`,
+or a vector of these; the signals of the result are named after the analysis points, with one
+signal per scalar channel. The signals of several analysis points are required to belong to
+one clock partition, since their order cannot be recovered otherwise.
+
+`oversample`, `t0`, `continuous_rate` and `tol` are passed to
+[`multirate_linearization`](@ref); `loop_openings` and the remaining keyword arguments, such
+as `op` and `t`, to the linearization.
+"""
+multirate_sensitivity(sys::ModelingToolkit.AbstractSystem, ap; kwargs...) = multirate_ap_linearization(get_sensitivity, sys, ap; kwargs...)
+
+"""
+    multirate_comp_sensitivity(sys, ap; kwargs...)
+
+The [`MultirateLinearization`](@ref) of the complementary sensitivity function at the analysis
+point `ap`, see [`multirate_sensitivity`](@ref).
+"""
+multirate_comp_sensitivity(sys::ModelingToolkit.AbstractSystem, ap; kwargs...) = multirate_ap_linearization(get_comp_sensitivity, sys, ap; kwargs...)
+
+"""
+    multirate_looptransfer(sys, ap; kwargs...)
+
+The [`MultirateLinearization`](@ref) of the loop-transfer function at the analysis point `ap`,
+see [`multirate_sensitivity`](@ref).
+"""
+multirate_looptransfer(sys::ModelingToolkit.AbstractSystem, ap; kwargs...) = multirate_ap_linearization(get_looptransfer, sys, ap; kwargs...)
+
+function multirate_ap_linearization(fun, sys, ap; loop_openings = [], oversample = 1, t0 = 0.0, continuous_rate = :fastest, tol = 1e-9, kwargs...)
+    names = signal_channel_names(sys, vcat(ap))
+    hl = hybrid_linearization(fun, sys, ap; loop_openings, kwargs...)
+    multirate_linearization(hl; oversample, t0, continuous_rate, tol, input_names = names, output_names = names)
 end
 
 """

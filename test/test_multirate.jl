@@ -332,6 +332,85 @@ end
     @test multirate_margins(mlc).gain_interval == (0.0, Inf)
 end
 
+@testset "Sensitivity functions at analysis points" begin
+    @named loop_closed = System([plant; fastfilter; slow_controller(slow(w)); hold; r ~ 0; d ~ 0], t)
+    opc = Dict(x => 0.0, xi => 0.0, w => 0.0)
+    mlS = multirate_sensitivity(loop_closed, :plant_input; op = opc)
+    mlT = multirate_comp_sensitivity(loop_closed, loop_closed.plant_input; op = opc)
+    mlR = multirate_looptransfer(loop_closed, :plant_input; op = opc)
+    @test [p.name for p in mlS.inputs] == [p.name for p in mlS.outputs] == [:plant_input]
+    @test length(mlS.inputs[1].times) == ratio
+    # The same model as the one created from the hybrid linearization
+    hl = get_sensitivity(loop_closed, :plant_input; op = opc, hybrid = true)
+    @test all(lifted_matrices(mlS) .≈ lifted_matrices(multirate_linearization(hl)))
+    wv = exp10.(range(-1, log10(π / dts), length = 7))
+    S, T, R = (freqresp(lifted_ss(m).sys, wv) for m in (mlS, mlT, mlR))
+    for k in eachindex(wv)
+        @test S[:, :, k] + T[:, :, k] ≈ I
+        # S = (I - R)⁻¹ with the loop-transfer function R of `get_looptransfer`
+        @test S[:, :, k] * (I - R[:, :, k]) ≈ I
+    end
+    @test multipliers(mlS; exclude_zero = true) ≈ multipliers(ml; exclude_zero = true) rtol = 1e-8
+end
+
+@testset "Step response" begin
+    nper = 4
+    ys, ws, uds = simulate_reference(m -> 1.0, m -> 0.0, nper)
+    # The step of `d` at its first instant; `ud` is computed at the same event
+    s = multirate_step(ml, 1, 3, (nper - 1) * dts)
+    @test s.t ≈ dts .* (0:nper-1)
+    @test s.y ≈ real(uds)
+    s = multirate_step(ml, Symbol("d(t)"), Symbol("w(t)"), (ratio * nper - 1) * dtf)
+    @test s.t ≈ dtf .* (0:ratio*nper-1)
+    @test s.y ≈ real(ws)
+    # With the period starting at the second fast tick, the step of `d` is applied at that
+    # tick and `ud` is first computed one fast tick before the end of the period
+    ml2 = multirate_linearization(loop, [d, r], [y, w, ud]; op, t0 = dtf)
+    ys2, ws2, uds2 = simulate_reference(m -> m >= 1 ? 1.0 : 0.0, m -> 0.0, nper + 1)
+    s = multirate_step(ml2, 1, 3, (nper - 1) * dts)
+    @test s.t ≈ (dts - dtf) .+ dts .* (0:nper-2)
+    @test s.y ≈ real(uds2[2:nper])
+    # An unstable mode that is not observable from the output does not affect the response
+    @variables v(t) xu(t)
+    kv = ShiftIndex(Clock(0.1))
+    @named hidden = System([v(kv) ~ 0.5 * v(kv - 1) + r(kv); D(xu) ~ 200 * xu + Hold(v)], t)
+    mlh = multirate_linearization(hidden, [r], [v]; op = Dict(v => 0.0, xu => 0.0, r => 0.0))
+    @test maximum(abs, multipliers(mlh)) > 1
+    sh = multirate_step(mlh, 1, 1, 4.0)
+    @test all(isfinite, sh.y)
+    @test sh.y[end] ≈ 2
+end
+
+@testset "Zero multipliers" begin
+    nonzero_eigvals = ControlSystemsMTK.nonzero_eigvals
+    λ = multipliers(ml)
+    @test sort(multipliers(ml; exclude_zero = true), by = abs) ≈ sort(filter(z -> abs(z) > 1e-10, λ), by = abs)
+    # A nilpotent block, whose computed eigenvalues are of the order of ε^(1/3), in an
+    # arbitrary basis
+    N = [0.0 -1 -1; 2 1 3; -1 0 -1]
+    @test iszero(N^3)
+    T = [1.0 2 0 1; 0 1 3 0; 1 0 1 2; 0 1 0 1]
+    M = T * cat(N, 0.7; dims = (1, 2)) / T
+    @test maximum(abs, filter(z -> abs(z - 0.7) > 0.1, eigvals(M))) > 1e-7
+    @test nonzero_eigvals(M) ≈ [0.7]
+    # A small nonzero eigenvalue is retained, also in a poorly scaled basis
+    for sc in (1.0, 1e8)
+        Ds = Diagonal([1.0, sc])
+        @test sort(abs.(nonzero_eigvals(Ds * [5e-7 1; 0 0.5] / Ds))) ≈ [5e-7, 0.5] rtol = 1e-6
+    end
+    @test isempty(nonzero_eigvals(zeros(2, 2)))
+    # The multipliers do not depend on the scaling of a state variable of the plant
+    kc = ShiftIndex(Clock(0.1))
+    @variables xs(t) ys(t) us(t)
+    for sc in (1.0, 1e15)
+        @named scaled = System([D(xs) ~ -xs + Hold(us) / sc; ys ~ sc * xs; us ~ -30 * Sample(0.1)(ys) + d], t)
+        mls = multirate_linearization(scaled, [d], [ys]; op = Dict(xs => 0.0, d => 0.0))
+        @test multipliers(mls; exclude_zero = true) ≈ [exp(-0.1) - 30 * (1 - exp(-0.1))] rtol = 1e-6
+    end
+    # The multipliers of the system between selected signals
+    @test multipliers(ml; inputs = 2, outputs = 3, exclude_zero = true) ≈ multipliers(ml; exclude_zero = true) rtol = 1e-8
+end
+
 @testset "Unsupported models" begin
     @test_throws "multirate_linearization" named_ss(loop, [d, r], [y]; op, hybrid = true)
     kn = ShiftIndex(Clock(dtf * sqrt(2)))
